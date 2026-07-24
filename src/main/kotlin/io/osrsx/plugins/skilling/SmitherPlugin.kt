@@ -1,15 +1,14 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.ItemRef
-import io.osrsx.api.profile
-import io.osrsx.config.PluginConfig
-import io.osrsx.config.and
-import io.osrsx.config.eq
-import io.osrsx.config.isTrue
+import io.osrsx.api.items.ItemRef
+import io.osrsx.api.platform.profile
+import io.osrsx.plugin.PluginSettings
+import io.osrsx.plugin.and
+import io.osrsx.plugin.eq
+import io.osrsx.plugin.isTrue
 import io.osrsx.plugin.Gfx2D
-import io.osrsx.plugin.HasPanel
-import io.osrsx.plugin.RoutinePlugin
-import io.osrsx.plugin.routine
+import io.osrsx.script.ScriptPlugin
+import io.osrsx.script.stagedScript
 
 /**
  * Smithing plugin with two modes (mirroring the miner's normal-vs-Motherlode split):
@@ -24,9 +23,9 @@ import io.osrsx.plugin.routine
  * Gears via the Loadout API ([SmithGear]) and shows a live stats overlay. Every loop is profiled under
  * `smither/…` spans (zero-overhead when profiling is off).
  */
-class SmitherPlugin : RoutinePlugin(), HasPanel {
+class SmitherPlugin : ScriptPlugin() {
 
-    object Config : PluginConfig("smither") {
+    object Config : PluginSettings("smither") {
         private const val ANVIL = "Anvil"
         private const val BF = "Blast Furnace"
 
@@ -145,7 +144,7 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
         val isBlastFurnace: Boolean get() = mode == BF
     }
 
-    override fun config() = Config
+    override fun settings() = Config
 
     private val stats by lazy { SmitherStats(ctx) }
     private val gear by lazy {
@@ -184,7 +183,9 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
             product = { currentProduct() },
             buyBars = { Config.buyBars },
             buyBatch = { Config.buyBatch },
+            gearNeeded = { gear.needed() },
             gearUp = { gearUp() },
+            requestStop = ::requestStop,
             stats = stats,
         )
     }
@@ -196,22 +197,29 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
             cofferTopUp = { Config.cofferTopUp },
             buyOres = { Config.buyOres },
             hopToBfWorld = { Config.hopToBfWorld },
+            gearNeeded = { gear.needed() },
             gearUp = { gearUp() },
             highlight = { Config.highlightObjects },
+            requestStop = ::requestStop,
             stats = stats,
         )
     }
 
-    /** The single "core" routine: the shared [smitherPrologue] guards (login/yield/stop/break/dialogue/idle)
-     *  plus a per-tick camera-hold refresh for the Blast Furnace, then a subroutine per mode. A
-     *  [RoutinePlugin] drives it — onStart/onStop/onLoop are wired for us; the routine's own onStart/onStop
-     *  hooks carry stats init and input/camera release. */
+    /** The single "core" stagedScript: the shared [smitherPrologue] guard stages (login/yield/stop/break/
+     *  dialogue/idle) plus a per-pass camera-hold refresh for the Blast Furnace, then a substage per mode
+     *  (one child pass per parent pass, so the guards re-evaluate between child steps — the old nested-
+     *  routine semantics). Its own onStart/onStop hooks carry stats init and input/camera release, and
+     *  cascade to the children. */
     private val core by lazy {
-        routine(ctx.profiler(), "smither", status = { stats.status = it }) {
+        stagedScript<Unit>("smither") {
+            readState { }
+            isComplete { false } // cyclic — the stop-target guard requestStop()s when a target is met
             smitherPrologue(
                 ctx,
                 lockInput = { Config.lockInput },
                 stopReason = { stops.reason() },
+                requestStop = ::requestStop,
+                status = { stats.status = it },
                 beforeEachExtra = { if (Config.isBlastFurnace) furnace.holdCamera() },
             )
             onStart {
@@ -226,8 +234,8 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
                 anvil.releaseInput()
                 furnace.releaseInput()
             }
-            subroutine("blast furnace", { Config.isBlastFurnace }, furnace.routine)
-            subroutine("anvil", { true }, anvil.routine)
+            substage("blast furnace", { Config.isBlastFurnace }, furnace.staged)
+            substage("anvil", { true }, anvil.staged)
         }
     }
 
@@ -241,11 +249,15 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
         return barPrice
     }
 
-    override fun routine() = core
+    // ONE plugin model: the staged ladder runs as a coroutine script on the client-thread pump — every
+    // substage gate and stage predicate reads live state directly, no snapshot layer, no hops — and each
+    // stage's blocking body executes as one coarse act on the actuator drain. Step delays pace as before
+    // (park). The ladder's own onStart/onStop hooks fire with the script lifecycle.
+    override fun script() = core.toScript()
 
     /** Reset the item to "first eligible" when the metal changes — a label for the old metal is invalid.
      *  Re-price when the Blast Furnace bar (or mode) changes so GP/hr tracks the new target. */
-    override fun onConfigChanged(key: String) {
+    override fun onSettingChanged(key: String) {
         if (key == "bar") Config.item = ""
         if (key == "bfBar" || key == "mode") refreshBarPrice()
     }

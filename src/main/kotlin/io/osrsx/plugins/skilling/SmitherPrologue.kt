@@ -1,38 +1,47 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.BreakManager
+import io.osrsx.api.platform.BreakManager
 import io.osrsx.api.PluginContext
-import io.osrsx.api.SceneEntity
+import io.osrsx.api.scene.SceneEntity
 import io.osrsx.api.get
-import io.osrsx.plugin.Plugin
 import io.osrsx.plugin.PluginLog
-import io.osrsx.plugin.RoutineBuilder
+import io.osrsx.script.StagedScriptBuilder
 import io.osrsx.util.Rng
 
 /**
- * The shared per-tick scaffolding every smither routine needs, expressed as [io.osrsx.plugin.Routine] guards +
- * a before-tick side effect instead of a hand-rolled loop — this REPLACES the old `SmitherLoop`.
+ * The shared per-pass scaffolding every smither ladder needs, expressed as LEADING [StagedScriptBuilder]
+ * stages + a before-each side effect instead of a hand-rolled loop — this REPLACES the old `SmitherLoop`
+ * (and its Routine-guard port).
  *
- * Guards run in priority order BEFORE the routine senses, so a heavy / side-effecting `sense()` (an inventory
- * read, a `gearUp()` that banks a hammer) never fires while logged out or on a break:
+ * Declared FIRST in the core stagedScript, so these guard stages match in priority order BEFORE either
+ * domain substage runs its own readState — a heavy / side-effecting child pass (an inventory read, a
+ * `gearUp()` that banks a hammer) never fires while logged out or on a break:
  *
  *   login → coordination-yield → stop-target → break → auto-dialogue → antiban-idle
  *
  * The always-run upkeep — input-lock maintenance + run-energy management + [beforeEachExtra] — is the
- * [RoutineBuilder.beforeEach] hook, gated on being logged in. Input-lock is plugin *policy* (a config toggle),
- * so it lives HERE in the plugin, not in the SDK base. [beforeEachExtra] is where the Blast Furnace refreshes
- * its camera hold EVERY tick (including break / idle ticks) so the lease can't lapse mid-run.
+ * [StagedScriptBuilder.beforeEach] hook, gated on being logged in. Input-lock is plugin *policy* (a config
+ * toggle), so it lives HERE in the plugin, not in the SDK base. [beforeEachExtra] is where the Blast Furnace
+ * refreshes its camera hold EVERY pass (including break / idle passes) so the lease can't lapse mid-run.
  *
- * NOTE — the auto-dialogue guard uses `canContinue()` (a "click to continue" prompt), NOT `inDialogue()`: the
- * Blast Furnace routine drives its OWN option menus (the coffer's Deposit prompt, the foreman's Yes/No fee),
- * so a blanket `inDialogue()` guard would fire on those menus and consume the tick — deadlocking the very
- * option menus a step is waiting on. `canContinue()` only fires on continue prompts (e.g. a level-up), which
- * both routines DO want auto-advanced; this matches the old `SmitherLoop` behaviour verbatim.
+ * Stage predicates run on the client thread (the script pump) and stay pure reads; the blocking work
+ * (the login flow, run toggling, dialogue clicks) goes through `act { }` onto the actuator drain. The old
+ * stop-target guard's `NO_LOOP` return maps to the plugin stop contract via [requestStop].
+ *
+ * NOTE — the auto-dialogue stage uses `canContinue()` (a "click to continue" prompt), NOT `inDialogue()`: the
+ * Blast Furnace ladder drives its OWN option menus (the coffer's Deposit prompt, the foreman's Yes/No fee),
+ * so a blanket `inDialogue()` guard would fire on those menus and consume the pass — deadlocking the very
+ * option menus a stage is waiting on. `canContinue()` only fires on continue prompts (e.g. a level-up), which
+ * both ladders DO want auto-advanced; this matches the old `SmitherLoop` behaviour verbatim.
  */
-fun <C> RoutineBuilder<C>.smitherPrologue(
+fun <S> StagedScriptBuilder<S>.smitherPrologue(
     ctx: PluginContext,
     lockInput: () -> Boolean,
     stopReason: () -> String?,
+    /** The plugin's stop contract ([io.osrsx.plugin.Plugin.requestStop]) — the old NO_LOOP self-stop. */
+    requestStop: () -> Unit,
+    /** Status sink (the old routine-level status label) — surfaces the chosen guard on the overlay. */
+    status: (String) -> Unit = {},
     beforeEachExtra: () -> Unit = {},
 ) {
     beforeEach {
@@ -40,20 +49,30 @@ fun <C> RoutineBuilder<C>.smitherPrologue(
             val want = lockInput()
             if (want && !ctx.input().isLocked()) ctx.input().lock()
             else if (!want && ctx.input().isLocked()) ctx.input().unlock()
-            ctx.walking().manageRun()
+            act("manage-run") { ctx.walker().local.manageRun() }
             beforeEachExtra()
         }
     }
-    guard("login", { !ctx.login().isLoggedIn() }) { ctx.login().login(); 1500 }
-    guard("yielding", { ctx.coordination().shouldYield() }) { Rng.uniform(1200, 2000) }
-    guard("stopping", { stopReason() != null }) {
+    stage("login", { !ctx.login().isLoggedIn() }) {
+        status("login")
+        act("login") { ctx.login().login() }
+        park(1500)
+    }
+    stage("yielding", { ctx.coordination().shouldYield() }) { status("yielding"); park(Rng.uniform(1200, 2000)) }
+    stage("stopping", { stopReason() != null }) {
+        status("stopping")
         PluginLog("smither").i("stopping — ${stopReason()}")
         if (ctx.input().isLocked()) ctx.input().unlock()
-        Plugin.NO_LOOP
+        requestStop()
+        park(600)
     }
-    guard("break", { ctx.services().get<BreakManager>()?.onBreak() == true }) { Rng.uniform(2000, 5000) }
-    guard("dialogue", { ctx.dialogues().canContinue() }) { ctx.dialogues().continueAuto(); Rng.uniform(600, 1000) }
-    guard("idle", { Rng.chance(IDLE_CHANCE) }) { Rng.uniform(IDLE_MIN_MS, IDLE_MAX_MS) }
+    stage("break", { ctx.services().get<BreakManager>()?.onBreak() == true }) { status("break"); park(Rng.uniform(2000, 5000)) }
+    stage("dialogue", { ctx.dialogues().canContinue() }) {
+        status("dialogue")
+        act("dialogue") { ctx.dialogues().continueAuto() }
+        park(Rng.uniform(600, 1000))
+    }
+    stage("idle", { Rng.chance(IDLE_CHANCE) }) { status("idle"); park(Rng.uniform(IDLE_MIN_MS, IDLE_MAX_MS)) }
 }
 
 private const val IDLE_CHANCE = 0.03
@@ -84,5 +103,5 @@ class IdleGate(private val ctx: PluginContext, private val defaultDebounceMs: Lo
 /** Can we stand next to [entity] and interact with it? (was `SmitherLoop.canReach`.) */
 fun PluginContext.canReach(entity: SceneEntity): Boolean {
     val tile = entity.tile() ?: return false
-    return walking().canReachToInteract(tile)
+    return terrain().canReachToInteract(tile)
 }

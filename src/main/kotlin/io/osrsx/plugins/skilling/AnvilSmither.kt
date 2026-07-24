@@ -1,22 +1,24 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.ItemRef
+import io.osrsx.api.items.ItemRef
 import io.osrsx.api.PluginContext
-import io.osrsx.api.RestockSpec
-import io.osrsx.api.section
+import io.osrsx.api.economy.RestockSpec
+import io.osrsx.api.platform.section
 import io.osrsx.plugin.Plugin
-import io.osrsx.plugin.Routine
-import io.osrsx.plugin.routine
+import io.osrsx.script.ScriptScope
+import io.osrsx.script.StagedScript
+import io.osrsx.script.stagedScript
 
 /**
- * The routine for ordinary anvil smithing: web-walk to the chosen catalogued [AnvilSite], bank for bars,
- * click an anvil, drive the smithing interface (group 312 — quantity "All", then the product's slot) and
- * let the batch run; re-bank when the bars run out. Stops itself when the bank runs dry of the chosen bar.
+ * The staged ladder for ordinary anvil smithing: web-walk to the chosen catalogued [AnvilSite], bank for
+ * bars, click an anvil, drive the smithing interface (group 312 — quantity "All", then the product's slot)
+ * and let the batch run; re-bank when the bars run out. Stops itself when the bank runs dry of the chosen
+ * bar (via the plugin stop contract, [requestStop]).
  *
  * The site is chosen explicitly from [AnvilSites] (by the player or "Auto — select best"), and an anvil is
  * only clicked once we're AT that site, so the bot can't drift to a stray anvil it passes en route. Every
- * logical step is timed under a `smither/…` span via the plugin [Profiler]. This is a guard-less subroutine
- * — the plugin's core routine owns the [smitherPrologue]; here the [routine]'s steps are the decision ladder.
+ * blocking helper is timed under a `smither/…` span via the plugin [Profiler]. This is a guard-less child
+ * — the plugin's core stagedScript owns the [smitherPrologue]; here the stages are the decision ladder.
  */
 class AnvilSmither(
     private val ctx: PluginContext,
@@ -25,7 +27,12 @@ class AnvilSmither(
     private val product: () -> SmithProduct?,
     private val buyBars: () -> Boolean,
     private val buyBatch: () -> Int,
+    /** PURE probe (client-thread safe) of whether a gear deficit is visible — routes to the gearing stage. */
+    private val gearNeeded: () -> Boolean,
+    /** One blocking gear-up step (bank/GE work) — run on the actuator drain via `act`. */
     private val gearUp: () -> Long?,
+    /** The plugin stop contract — the old `Plugin.NO_LOOP` self-stop. */
+    private val requestStop: () -> Unit,
     private val stats: SmitherStats,
 ) {
     /** Two-phase interface latch: the quantity button is clicked first, the product slot next loop. */
@@ -38,51 +45,55 @@ class AnvilSmither(
     private val gate = IdleGate(ctx)
 
     /**
-     * One coherent read per tick, shared by every step (see [io.osrsx.plugin.Routine]). [gear] is sensed FIRST
-     * (before any other read), exactly as the old top-of-loop `gearUp()?.let { return it }` did, so a gearing
-     * tick never touches the rest of the game state. When the smithing interface isn't open the [qtyClicked]
-     * latch is reset here (its old `if (smithingOpen()) … else qtyClicked = false` home).
+     * One coherent read per pass, shared by every stage predicate. [gear] is now the PURE [gearNeeded]
+     * probe (the blocking gear-up WORK moved into the gearing stage's `act`, off the client thread); it is
+     * read first and routes to the first stage, exactly as the old top-of-loop `gearUp()?.let { return it }`
+     * ordering did. When the smithing interface isn't open the [qtyClicked] latch is reset here (its old
+     * `if (smithingOpen()) … else qtyClicked = false` home).
      */
     private data class Snap(
-        val gear: Long?,
+        val gear: Boolean,
         val product: SmithProduct?,
         val smithingOpen: Boolean,
         val stillWorking: Boolean,
     )
 
-    /** The decision ladder in the SAME priority order as the old hand-rolled `step()` when-branches. */
-    val routine: Routine<*> = routine<Snap>(
-        profiler = ctx.profiler(),
-        spanPrefix = "smither",
-        status = { stats.status = it },
-        sense = {
-            val gear = gearUp()
-            if (gear != null) {
-                Snap(gear, null, false, false)
-            } else {
-                val open = smithingOpen()
-                if (!open) qtyClicked = false
-                Snap(
-                    gear = null,
-                    product = product(),
-                    smithingOpen = open,
-                    stillWorking = gate.stillBusy(IDLE_DEBOUNCE_MS),
-                )
-            }
-        },
-    ) {
-        step("gearing up", { gear != null }) { gear!! }
-        step("no item chosen", { product == null }) { stats.status = "no item chosen"; snap(1200, 2500) }
-        step("interface", { smithingOpen }) { driveInterface(product!!) }
+    /** The snapshot the current pass matched on, stashed by readState so stage bodies (which run without
+     *  the state parameter) act on the same coherent view their predicate selected. */
+    private lateinit var s: Snap
+
+    /** The decision ladder in the SAME priority order as the old hand-rolled `step()` when-branches.
+     *  Predicates are pure client-thread reads; each stage's blocking body runs as ONE coarse `act` on the
+     *  actuator drain, and its returned delay paces the next pass exactly as the old step delays did. */
+    val staged: StagedScript<*> = stagedScript<Snap>("smither/anvil") {
+        readState {
+            val open = smithingOpen()
+            if (!open) qtyClicked = false
+            Snap(
+                gear = gearNeeded(),
+                product = product(),
+                smithingOpen = open,
+                stillWorking = gate.stillBusy(IDLE_DEBOUNCE_MS),
+            ).also { s = it }
+        }
+        isComplete { false } // cyclic — the plugin's stop targets / requestStop end the run
+        stage("gearing up", { it.gear }) { stats.status = "gearing up"; pace(act("gear") { gearUp() ?: 0L }) }
+        stage("no item chosen", { it.product == null }) { park(run { stats.status = "no item chosen"; snap(1200, 2500) }) }
+        stage("interface", { it.smithingOpen }) { pace(act("interface") { driveInterface(s.product!!) }) }
         // Debounced idle: the anvil animation dips between hammer swings, so only a sustained idle means
         // the batch finished (avoids re-clicking the anvil mid-batch, which would reopen the interface).
-        step("smithing", { stillWorking }) { stats.status = "smithing"; snap(400, 1100) }
+        stage("smithing", { it.stillWorking }) { park(run { stats.status = "smithing"; snap(400, 1100) }) }
         // A GE restock is underway — drive the loadout (it handles the GE trip itself) BEFORE the travel
         // branch, which would otherwise fight the loadout's own walking (the bank-vs-site oscillation class).
-        step("restocking", { restocking }) { restock(product!!) }
+        stage("restocking", { restocking }) { pace(act("restock") { restock(s.product!!) }) }
         // Travel/smith/bank — the old "else" tail: travel FIRST while the inventory is light, then either
         // hammer (bars in hand) or bank for a fresh load.
-        step("working", { true }) { travelSmithOrBank(product!!) }
+        stage("working", { true }) { pace(act("working") { travelSmithOrBank(s.product!!) }) }
+    }
+
+    /** Park a step body's returned delay; the old `Plugin.NO_LOOP` self-stop maps to [requestStop]. */
+    private suspend fun ScriptScope.pace(delayMs: Long) {
+        if (delayMs == Plugin.NO_LOOP) { requestStop(); park(600) } else park(delayMs)
     }
 
     fun releaseInput() { if (ctx.input().isLocked()) ctx.input().unlock() }
@@ -100,7 +111,7 @@ class AnvilSmither(
         val me = ctx.players().localPlayer()?.tile()
         if (me == null || me.distanceTo(target.tile) > SITE_RADIUS) {
             stats.status = "walking"
-            ctx.webWalking().walkTo(target.tile)
+            ctx.walker().global.pathTo(target.tile)
             return snap(300, 1100)
         }
         return if (ctx.inventory().count(bar().barName) >= product.bars) smith() else bankBars(product)
@@ -131,7 +142,7 @@ class AnvilSmither(
         }
         site()?.let { target ->
             stats.status = "walking"
-            ctx.walking().walkStep(ctx.walking().reachableNear(target.tile))
+            ctx.walker().local.walkStep(ctx.terrain().reachableNear(target.tile))
             return@section snap(300, 1000)
         }
         stats.status = "waiting"

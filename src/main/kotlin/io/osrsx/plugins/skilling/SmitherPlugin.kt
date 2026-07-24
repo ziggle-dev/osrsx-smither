@@ -8,7 +8,7 @@ import io.osrsx.plugin.eq
 import io.osrsx.plugin.isTrue
 import io.osrsx.plugin.Gfx2D
 import io.osrsx.plugin.HasPanel
-import io.osrsx.plugin.RoutinePlugin
+import io.osrsx.plugin.ClientThreadPlugin
 import io.osrsx.plugin.routine
 
 /**
@@ -24,7 +24,7 @@ import io.osrsx.plugin.routine
  * Gears via the Loadout API ([SmithGear]) and shows a live stats overlay. Every loop is profiled under
  * `smither/…` spans (zero-overhead when profiling is off).
  */
-class SmitherPlugin : RoutinePlugin(), HasPanel {
+class SmitherPlugin : ClientThreadPlugin(), HasPanel {
 
     object Config : PluginSettings("smither") {
         private const val ANVIL = "Anvil"
@@ -241,7 +241,13 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
         return barPrice
     }
 
-    override fun routine() = core
+    // Client-thread model (sense→decide→actuate): the routine ladder DECIDES on the client thread —
+    // every subroutine gate and step predicate reads live state directly, no snapshot layer, no hops —
+    // and the selected step's body executes on the actuator drain thread. Step delays pace as before.
+    override fun onClientTick() = drive(core)
+
+    override fun onStart() = core.start()
+    override fun onStop() = core.stop()
 
     /** Reset the item to "first eligible" when the metal changes — a label for the old metal is invalid.
      *  Re-price when the Blast Furnace bar (or mode) changes so GP/hr tracks the new target. */

@@ -13,8 +13,9 @@ import io.osrsx.api.items.depositAllExcept
 import io.osrsx.api.platform.section
 import io.osrsx.plugin.Plugin
 import io.osrsx.plugin.PluginLog
-import io.osrsx.plugin.Routine
-import io.osrsx.plugin.routine
+import io.osrsx.script.ScriptScope
+import io.osrsx.script.StagedScript
+import io.osrsx.script.stagedScript
 import java.awt.Color
 
 /**
@@ -42,8 +43,13 @@ class BlastFurnaceRoutine(
     private val cofferTopUp: () -> Int,
     private val buyOres: () -> Boolean,
     private val hopToBfWorld: () -> Boolean,
+    /** PURE probe (client-thread safe) of whether a gear deficit is visible — routes to the gearing stage. */
+    private val gearNeeded: () -> Boolean,
+    /** One blocking gear-up step (bank/GE work) — run on the actuator drain via `act`. */
     private val gearUp: () -> Long?,
     private val highlight: () -> Boolean,
+    /** The plugin stop contract — the old `Plugin.NO_LOOP` self-stop. */
+    private val requestStop: () -> Unit,
     private val stats: SmitherStats,
 ) {
     private val log = PluginLog("smither")
@@ -146,14 +152,15 @@ class BlastFurnaceRoutine(
     }
 
     /**
-     * One coherent read per tick, shared by every step (see [io.osrsx.plugin.Routine]). [gear] is sensed FIRST
-     * (before any varbit/inventory read), exactly as the old top-of-loop `gearUp()?.let { return it }` did, so a
-     * gearing tick never touches the furnace. The async coal-bag Empty reconcile — cleared once its tipped coal
-     * has actually arrived — runs here too, before any routing, so it fires every non-gearing tick the way the
-     * old `step()` ran it before its `when`.
+     * One coherent read per pass, shared by every stage predicate. [gear] is now the PURE [gearNeeded]
+     * probe (the blocking gear-up WORK moved into the gearing stage's `act`, off the client thread); it is
+     * read first and routes to the first stage, exactly as the old top-of-loop `gearUp()?.let { return it }`
+     * ordering did. The async coal-bag Empty reconcile — cleared once its tipped coal has actually arrived
+     * — runs here too, before any routing, so it fires every pass the way the old `step()` ran it before
+     * its `when`.
      */
     private data class Snap(
-        val gear: Long?,
+        val gear: Boolean,
         val bar: BlastBar,
         val held: Int,
         val barsReady: Int,
@@ -162,92 +169,98 @@ class BlastFurnaceRoutine(
         val cofferLow: Boolean,
     )
 
+    /** The snapshot the current pass matched on, stashed by readState so stage bodies (which run without
+     *  the state parameter) act on the same coherent view their predicate selected. */
+    private lateinit var s: Snap
+
     /** The decision ladder in the SAME priority order as the old hand-rolled `step()`: the plugin's core
-     *  routine owns the [smitherPrologue] (and refreshes [holdCamera] every tick via its `beforeEachExtra`),
-     *  so this is a guard-less subroutine — the camera + idle-mouse humanizers stay parked for the whole run,
-     *  the lease refreshing on every tick so it can't lapse mid-run. We block only ZOOM + PITCH to hold the
-     *  overhead framing (the cramped room needs objects on-screen) while leaving yaw free. */
-    val routine: Routine<*> = routine<Snap>(
-        profiler = ctx.profiler(),
-        spanPrefix = "smither",
-        status = { stats.status = it },
-        sense = {
-            val gear = gearUp()
+     *  stagedScript owns the [smitherPrologue] (and refreshes [holdCamera] every pass via its
+     *  `beforeEachExtra`), so this is a guard-less child — the camera + idle-mouse humanizers stay parked
+     *  for the whole run, the lease refreshing on every pass so it can't lapse mid-run. We block only
+     *  ZOOM + PITCH to hold the overhead framing (the cramped room needs objects on-screen) while leaving
+     *  yaw free. Predicates are pure client-thread reads; each stage's blocking body runs as ONE coarse
+     *  `act` on the actuator drain, its returned delay pacing the next pass exactly as the old step delays. */
+    val staged: StagedScript<*> = stagedScript<Snap>("smither/blast-furnace") {
+        readState {
             val bar = bar()
-            if (gear != null) {
-                Snap(gear, bar, 0, 0, 0, 0, false)
-            } else {
-                // The coal-bag Empty completes ASYNCHRONOUSLY: once the tipped coal lands in the inventory,
-                // holdingOre routes to feedConveyor (which outranks the `coalBagFilled` step below), so
-                // emptyCoalBag never re-runs to notice its own success and clear the flag — leaving it to try to
-                // empty the now-empty bag again after the coal is fed (the "empties once, then attempts 3 more
-                // times" bug). Reconcile it here, before the routing: if an Empty was in flight and the bag's
-                // coal has now arrived, mark the load done.
-                if (emptyingBag && ctx.inventory().count("Coal") > coalAtEmptyStart) {
-                    coalBagFilled = false; emptyingBag = false; emptyStartedAt = 0L
-                }
-                val coffer = ctx.varps().varbit(COFFER_VARBIT)
-                cofferSecsLeft = cofferSecondsLeftFor(coffer) // for the overlay
-                Snap(
-                    gear = null,
-                    bar = bar,
-                    held = ctx.inventory().count(bar.barName),
-                    barsReady = ctx.varps().varbit(bar.barVarbit),
-                    oreBuffered = ctx.varps().varbit(bar.oreVarbit),
-                    coalBuffered = ctx.varps().varbit(COAL_VARBIT),
-                    cofferLow = cofferRunningLow(coffer),
-                )
+            // The coal-bag Empty completes ASYNCHRONOUSLY: once the tipped coal lands in the inventory,
+            // holdingOre routes to feedConveyor (which outranks the `coalBagFilled` stage below), so
+            // emptyCoalBag never re-runs to notice its own success and clear the flag — leaving it to try to
+            // empty the now-empty bag again after the coal is fed (the "empties once, then attempts 3 more
+            // times" bug). Reconcile it here, before the routing: if an Empty was in flight and the bag's
+            // coal has now arrived, mark the load done.
+            if (emptyingBag && ctx.inventory().count("Coal") > coalAtEmptyStart) {
+                coalBagFilled = false; emptyingBag = false; emptyStartedAt = 0L
             }
-        },
-    ) {
-        step("gearing up", { gear != null }) { gear!! }
+            val coffer = ctx.varps().varbit(COFFER_VARBIT)
+            cofferSecsLeft = cofferSecondsLeftFor(coffer) // for the overlay
+            Snap(
+                gear = gearNeeded(),
+                bar = bar,
+                held = ctx.inventory().count(bar.barName),
+                barsReady = ctx.varps().varbit(bar.barVarbit),
+                oreBuffered = ctx.varps().varbit(bar.oreVarbit),
+                coalBuffered = ctx.varps().varbit(COAL_VARBIT),
+                cofferLow = cofferRunningLow(coffer),
+            ).also { s = it }
+        }
+        isComplete { false } // cyclic — the plugin's stop targets / requestStop end the run
+        stage("gearing up", { it.gear }) { stats.status = "gearing up"; pace(act("gear") { gearUp() ?: 0L }) }
         // Get onto an official Blast Furnace world before touching the furnace — only those run the paid
         // dwarves the coffer funds. A hop is PER-WORLD (coffer gp, buffered ore and finished bars stay on
         // the world we leave), so only hop from a clean slate; otherwise fall through and let the normal
-        // steps drain what's in the furnace first, then hop on a later tick.
-        step("hopping world", {
+        // stages drain what's in the furnace first, then hop on a later pass.
+        stage("hopping world", {
             hopToBfWorld() && !onBlastFurnaceWorld() &&
-                held == 0 && !holdingOre(bar) && barsReady == 0 && oreBuffered == 0 && !coalBagFilled
-        }) { hopToBlastFurnace() }
+                it.held == 0 && !holdingOre(it.bar) && it.barsReady == 0 && it.oreBuffered == 0 && !coalBagFilled
+        }) { pace(act("hop-world") { hopToBlastFurnace() }) }
         // Not at the furnace yet → web-walk in (the walker knows the Keldagrim routes).
-        step("walking in", { !atFurnace() }) { walkIn() }
+        stage("walking in", { !atFurnace() }) { pace(act("walk-in") { walkIn() }) }
         // Once we're in the room, set a fixed overhead + fully-zoomed-out view so every furnace object
         // (belt/dispenser/coffer) stays on screen and clickable; re-asserted only when it has DRIFTED.
-        step("framing camera", { cameraNeedsFraming() }) { frameCamera(); snap(200, 500) }
+        stage("framing camera", { cameraNeedsFraming() }) {
+            stats.status = "framing camera"
+            pace(act("frame-camera") { frameCamera(); snap(200, 500) })
+        }
         // DRAIN whatever we're carrying FIRST so the inventory has a free slot before any coin/coffer
         // withdraw — funding the coffer while holding a full ore load silently failed and looped (the
         // "stuck withdrawing gold with a full inventory" bug).
         // Finished bars in hand → bank them (also our stats tally point).
-        step("banking bars", { held > 0 }) { bankBars(bar) }
+        stage("banking bars", { it.held > 0 }) { pace(act("bank-bars") { bankBars(s.bar) }) }
         // The bank ran dry and we're restocking from Ordan's ore store — finish that before feeding.
-        step("buying ore", { buyingOre != null }) { buyOre() }
+        stage("buying ore", { buyingOre != null }) { pace(act("buy-ore") { buyOre() }) }
         // Ore in hand → feed the conveyor (one click deposits the whole inventory of ore).
-        step("feeding conveyor", { holdingOre(bar) }) { feedConveyor(bar) }
+        stage("feeding conveyor", { holdingOre(it.bar) }) { pace(act("feed-conveyor") { feedConveyor(s.bar) }) }
         // Loose coal fed, but the coal bag still holds a load → tip it into the inventory AT THE BELT, then
-        // it feeds on the next tick (the bag's whole point: a second coal load with no extra bank trip).
-        step("emptying coal bag", { coalBagFilled }) { emptyCoalBag() }
+        // it feeds on the next pass (the bag's whole point: a second coal load with no extra bank trip).
+        stage("emptying coal bag", { coalBagFilled }) { pace(act("empty-coal-bag") { emptyCoalBag() }) }
         // Just fed the target ore → go STRAIGHT to the bar dispenser (walk-to-interact lands as "Take"
         // opens); never bank a fresh load in the varbit-lag gap and backtrack.
-        step("collecting fed", { awaitingCollect }) { collect(bar) }
+        stage("collecting fed", { awaitingCollect }) { pace(act("collect") { collect(s.bar) }) }
         // Inventory is clear now → keep the coffer funded (just-in-time by estimated drain, not 5 min
         // early). The dwarves stop smelting on an empty coffer.
-        step("filling coffer", { cofferLow }) { fundCoffer() }
+        stage("filling coffer", { it.cofferLow }) { pace(act("fund-coffer") { fundCoffer() }) }
         // Under 60 Smithing the foreman's 2,500 gp buys 10 minutes — re-pay just before it lapses.
-        step("paying foreman", {
+        stage("paying foreman", {
             ctx.skills().real(Skill.SMITHING) in 1..59 &&
                 System.currentTimeMillis() - lastPaidMs > FOREMAN_REPAY_MS
-        }) { payForeman() }
+        }) { pace(act("pay-foreman") { payForeman() }) }
         // Everything fed and smelted → take the batch from the dispenser.
-        step("collecting bars", { barsReady > 0 && oreBuffered == 0 }) { collect(bar) }
+        stage("collecting bars", { it.barsReady > 0 && it.oreBuffered == 0 }) { pace(act("collect") { collect(s.bar) }) }
         // Ore still washing through the furnace → give it a beat.
-        step("smelting", { oreBuffered > 0 }) { stats.status = "smelting"; snap(900, 1800) }
+        stage("smelting", { it.oreBuffered > 0 }) { park(run { stats.status = "smelting"; snap(900, 1800) }) }
         // Just fed a load but the furnace varbits haven't caught up yet (they lag a tick) → wait for them
         // before concluding the furnace is idle and banking a fresh load (that premature trip = the backtrack).
-        step("settling", { System.currentTimeMillis() - lastFedMs < FURNACE_SETTLE_MS }) {
-            stats.status = "smelting"; snap(500, 1000)
+        stage("settling", { System.currentTimeMillis() - lastFedMs < FURNACE_SETTLE_MS }) {
+            park(run { stats.status = "smelting"; snap(500, 1000) })
         }
         // Nothing in flight → withdraw the next load (coal first while the buffer is short).
-        step("withdrawing", { true }) { withdrawLoad(bar, coalBuffered) }
+        stage("withdrawing", { true }) { pace(act("withdraw-load") { withdrawLoad(s.bar, s.coalBuffered) }) }
+    }
+
+    /** Park a step body's returned delay; the old `Plugin.NO_LOOP` self-stop maps to [requestStop]. */
+    private suspend fun ScriptScope.pace(delayMs: Long) {
+        if (delayMs == Plugin.NO_LOOP) { requestStop(); park(600) } else park(delayMs)
     }
 
     /** Are we in the Blast Furnace room (near the anchor)? */

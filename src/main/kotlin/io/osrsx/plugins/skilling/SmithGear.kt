@@ -42,6 +42,25 @@ class SmithGear(
      *  while the bank is shut). */
     private var wearablesChecked = false
 
+    /**
+     * PURE probe of the same target check [ensure] opens with — container reads only, never a bank/GE
+     * trip — safe as a stage predicate on the client thread. True while a gear deficit is visible;
+     * [ensure] (run via the actuator) still applies its own [GEAR_CONFIRM] streak debounce before
+     * touching the bank. Resets the streak when the targets read as met, mirroring the reset the old
+     * every-tick `ensure()` call did.
+     */
+    fun needed(): Boolean {
+        val invNames = ctx.inventory().items().mapNotNull { it.name }
+        val equipIds = ctx.equipment().items().mapTo(HashSet()) { it.id }
+        val equipNames = ctx.equipment().items().mapNotNull { it.name }.toHashSet()
+        val hasHammer = !wantHammer() || invNames.any { it in HAMMERS }
+        val glovesDone = !wantIceGloves() || wearablesChecked || ICE_GLOVES in equipIds
+        val gracefulTargets = if (wantIceGloves()) GRACEFUL_PIECES.filter { it != GRACEFUL_GLOVES } else GRACEFUL_PIECES
+        val gracefulDone = !wantGraceful() || wearablesChecked || gracefulTargets.all { it in equipNames }
+        if (hasHammer && glovesDone && gracefulDone) { gearUnmetStreak = 0; return false }
+        return true
+    }
+
     /** Drive one step toward holding the hammer, wearing owned ice gloves / graceful, and a decluttered inv. */
     fun ensure(): Long? = ctx.profiler().section("smither/gear") {
         // Read each container ONCE (a single client-thread hop each) and match locally.

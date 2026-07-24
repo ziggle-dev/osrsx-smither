@@ -1,9 +1,9 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.ItemRef
+import io.osrsx.api.items.ItemRef
 import io.osrsx.api.PluginContext
-import io.osrsx.api.RestockSpec
-import io.osrsx.api.section
+import io.osrsx.api.economy.RestockSpec
+import io.osrsx.api.platform.section
 import io.osrsx.util.Rng
 
 /**
@@ -15,7 +15,7 @@ import io.osrsx.util.Rng
  *    bought — a Fight Arena drop), else a bucket of water carried; the **coal bag kept** if owned;
  *  - **Graceful (agility) clothing worn if owned** — each piece equipped when the account has it (never
  *    bought), matched by name so any recolour counts;
- *  - **declutter**: because [io.osrsx.api.Loadouts.apply] deposits every FOREIGN item (anything not declared
+ *  - **declutter**: because [io.osrsx.api.economy.Loadouts.apply] deposits every FOREIGN item (anything not declared
  *    in the loadout) plus excess, applying this loadout at gear-up strips transport junk (teleport tabs,
  *    stray jewellery, leftover drops) down to the required set — exactly like the miner's gear-up.
  *

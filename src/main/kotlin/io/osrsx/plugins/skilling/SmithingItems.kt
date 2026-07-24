@@ -1,9 +1,9 @@
 package io.osrsx.plugins.skilling
 
 import io.osrsx.api.PluginContext
-import io.osrsx.api.Skill
-import io.osrsx.api.Tile
-import io.osrsx.api.WorldInfo
+import io.osrsx.api.player.Skill
+import io.osrsx.api.scene.Tile
+import io.osrsx.api.platform.WorldInfo
 
 /**
  * The static Smithing catalogue the [SmitherPlugin] is driven by, plus the live account checks that decide

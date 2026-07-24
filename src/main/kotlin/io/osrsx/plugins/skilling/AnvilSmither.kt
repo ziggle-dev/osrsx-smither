@@ -1,9 +1,9 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.ItemRef
+import io.osrsx.api.items.ItemRef
 import io.osrsx.api.PluginContext
-import io.osrsx.api.RestockSpec
-import io.osrsx.api.section
+import io.osrsx.api.economy.RestockSpec
+import io.osrsx.api.platform.section
 import io.osrsx.plugin.Plugin
 import io.osrsx.plugin.Routine
 import io.osrsx.plugin.routine
@@ -100,7 +100,7 @@ class AnvilSmither(
         val me = ctx.players().localPlayer()?.tile()
         if (me == null || me.distanceTo(target.tile) > SITE_RADIUS) {
             stats.status = "walking"
-            ctx.webWalking().walkTo(target.tile)
+            ctx.walker().global.pathTo(target.tile)
             return snap(300, 1100)
         }
         return if (ctx.inventory().count(bar().barName) >= product.bars) smith() else bankBars(product)
@@ -131,7 +131,7 @@ class AnvilSmither(
         }
         site()?.let { target ->
             stats.status = "walking"
-            ctx.walking().walkStep(ctx.walking().reachableNear(target.tile))
+            ctx.walker().local.walkStep(ctx.terrain().reachableNear(target.tile))
             return@section snap(300, 1000)
         }
         stats.status = "waiting"

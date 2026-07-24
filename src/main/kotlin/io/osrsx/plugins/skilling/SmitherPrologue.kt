@@ -1,8 +1,8 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.BreakManager
+import io.osrsx.api.platform.BreakManager
 import io.osrsx.api.PluginContext
-import io.osrsx.api.SceneEntity
+import io.osrsx.api.scene.SceneEntity
 import io.osrsx.api.get
 import io.osrsx.plugin.Plugin
 import io.osrsx.plugin.PluginLog
@@ -40,7 +40,7 @@ fun <C> RoutineBuilder<C>.smitherPrologue(
             val want = lockInput()
             if (want && !ctx.input().isLocked()) ctx.input().lock()
             else if (!want && ctx.input().isLocked()) ctx.input().unlock()
-            ctx.walking().manageRun()
+            ctx.walker().local.manageRun()
             beforeEachExtra()
         }
     }
@@ -84,5 +84,5 @@ class IdleGate(private val ctx: PluginContext, private val defaultDebounceMs: Lo
 /** Can we stand next to [entity] and interact with it? (was `SmitherLoop.canReach`.) */
 fun PluginContext.canReach(entity: SceneEntity): Boolean {
     val tile = entity.tile() ?: return false
-    return walking().canReachToInteract(tile)
+    return terrain().canReachToInteract(tile)
 }

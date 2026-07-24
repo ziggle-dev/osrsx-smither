@@ -1,17 +1,16 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.BankingService
-import io.osrsx.api.CameraAction
-import io.osrsx.api.HIGHLIGHT_FOREVER
-import io.osrsx.api.Highlight
-import io.osrsx.api.HighlightStyle
-import io.osrsx.api.ItemRef
+import io.osrsx.api.input.CameraAction
+import io.osrsx.api.ui.HIGHLIGHT_FOREVER
+import io.osrsx.api.ui.Highlight
+import io.osrsx.api.ui.HighlightStyle
+import io.osrsx.api.items.ItemRef
 import io.osrsx.api.PluginContext
-import io.osrsx.api.SceneEntity
-import io.osrsx.api.Skill
-import io.osrsx.api.Tile
-import io.osrsx.api.get
-import io.osrsx.api.section
+import io.osrsx.api.scene.SceneEntity
+import io.osrsx.api.player.Skill
+import io.osrsx.api.scene.Tile
+import io.osrsx.api.items.depositAllExcept
+import io.osrsx.api.platform.section
 import io.osrsx.plugin.Plugin
 import io.osrsx.plugin.PluginLog
 import io.osrsx.plugin.Routine
@@ -260,7 +259,7 @@ class BlastFurnaceRoutine(
     /** Web-walk into the furnace room (the walker knows the Keldagrim routes). */
     private fun walkIn(): Long {
         stats.status = "walking"
-        ctx.webWalking().walkTo(ANCHOR)
+        ctx.walker().global.pathTo(ANCHOR)
         return snap(300, 1100)
     }
 
@@ -296,9 +295,9 @@ class BlastFurnaceRoutine(
         if (System.currentTimeMillis() - cofferClickedAt < ACTION_RETRY_MS) return@section snap(300, 800)
 
         val coffer = ctx.objects().query().named("Coffer").withAction("Use").nearest()
-            ?: run { stats.status = "walking"; ctx.webWalking().walkTo(ANCHOR); return@section snap(300, 1200) }
+            ?: run { stats.status = "walking"; ctx.walker().global.pathTo(ANCHOR); return@section snap(300, 1200) }
         mark(coffer, Color.ORANGE, "Fund coffer")
-        if (coffer.leftClickIfDefault("Use") || coffer.interactPrecise("Use")) {
+        if (coffer.leftClickIfDefault("Use") || coffer.interact("Use")) {
             cofferClickedAt = System.currentTimeMillis()
         }
         snap(500, 1200)
@@ -316,16 +315,15 @@ class BlastFurnaceRoutine(
             return@section snap(700, 1400)
         }
         val foreman = ctx.npcs().closest(FOREMAN)
-            ?: run { stats.status = "walking"; ctx.webWalking().walkTo(ANCHOR); return@section snap(300, 1200) }
+            ?: run { stats.status = "walking"; ctx.walker().global.pathTo(ANCHOR); return@section snap(300, 1200) }
         foreman.interact("Pay") // NPC click walks-to-interact directly
         snap(800, 1600)
     }
 
     /** Deposit the finished bars AND any travel junk (the combat bracelet the web-walker teleported here on,
-     *  stray drops) in one pass — keeping only the run's tools — via the shared [BankingService]. */
+     *  stray drops) in one pass — keeping only the run's tools — via the bank's [depositAllExcept]. */
     private fun bankBars(bar: BlastBar): Long = ctx.profiler().section("smither/bf-bank") {
         stats.status = "banking"
-        val banking = ctx.services().get<BankingService>() ?: return@section snap(700, 1600)
         ensureBankOpen()?.let { return@section it }
         awaitingCollect = false // bars in hand → the collect cycle is done
         stats.addProduced(ctx.inventory().count(bar.barName))
@@ -334,7 +332,7 @@ class BlastFurnaceRoutine(
         // then clear the rule immediately so the swap never leaks. Keep only the coal bag, bucket and coins.
         val rule = ctx.menu().setDefault("Deposit-All")
         try {
-            banking.depositAllExcept(*KEEP_REFS)
+            ctx.depositAllExcept(*KEEP_REFS)
         } finally {
             ctx.menu().remove(rule)
         }
@@ -387,12 +385,12 @@ class BlastFurnaceRoutine(
                 // off to the anchor and back (the backtracking). Only web-walk if we truly left the room.
                 val me = ctx.players().localPlayer()?.tile()
                 if (me != null && me.distanceTo(ANCHOR) <= BF_RADIUS) { stats.status = "belt busy"; return@section snap(400, 800) }
-                stats.status = "walking"; ctx.webWalking().walkTo(ANCHOR); return@section snap(300, 1200)
+                stats.status = "walking"; ctx.walker().global.pathTo(ANCHOR); return@section snap(300, 1200)
             }
         mark(belt, Color.GREEN, "Feed")
         oreAtFeed = ore
         fedPrimaryOre = ctx.inventory().count(bar.primaryOre) > 0 // this load is the target ore, not just coal
-        if (belt.leftClickIfDefault("Put-ore-on") || belt.interactPrecise("Put-ore-on")) {
+        if (belt.leftClickIfDefault("Put-ore-on") || belt.interact("Put-ore-on")) {
             feeding = true; feedClickedAt = System.currentTimeMillis()
             // Latch "dispenser is next" the MOMENT the selected-ore click lands — don't wait to detect the ore
             // leaving. The feeding latch can time out right as the ore deposits (isMoving flickers false past the
@@ -425,14 +423,14 @@ class BlastFurnaceRoutine(
         }
         // Click "Take" DIRECTLY — don't wait for the action to appear. The dispenser shows "Check" for the
         // instant right after the ore's fed, but the walk-to-interact takes just long enough that "Take" has
-        // opened by the time we arrive; interactPrecise walks us over. The taking latch retries if we're a
+        // opened by the time we arrive; a precise interact walks us over. The taking latch retries if we're a
         // hair early. (Matched by name so we still find it while it reads "Check".)
         val dispenser = ctx.objects().query().named("Bar dispenser").nearest()
-            ?: run { stats.status = "walking"; ctx.webWalking().walkTo(ANCHOR); return@section snap(300, 1200) }
+            ?: run { stats.status = "walking"; ctx.walker().global.pathTo(ANCHOR); return@section snap(300, 1200) }
         mark(dispenser, Color.YELLOW, "Take")
         // Plain LEFT-CLICK the dispenser on its default action (it reads "Check" for the instant after the
         // ore's fed, "Take" once bars form). We DON'T target "Take" — it isn't in the menu yet when we click,
-        // which left interactPrecise stuck; the walk-to-interact lands right as it flips to "Take".
+        // which left the precise interact stuck; the walk-to-interact lands right as it flips to "Take".
         if (dispenser.interact()) {
             taking = true; takeClickedAt = System.currentTimeMillis()
         }
@@ -567,7 +565,7 @@ class BlastFurnaceRoutine(
     /** Withdraw the whole stack of [name] into the free slots with a single LEFT-CLICK by menu-injecting
      *  "Withdraw-All" as the item's default for just this click, then removing the rule. Falls back to a plain
      *  Withdraw-All if the item can't be brought on-screen. */
-    private fun withdrawAllInjected(bank: io.osrsx.api.Bank, name: String) {
+    private fun withdrawAllInjected(bank: io.osrsx.api.items.Bank, name: String) {
         val id = bank.getItem(name)?.id ?: run { bank.withdraw(name, 0); return }
         val rule = ctx.menu().setDefault("Withdraw-All", name)
         try {
@@ -616,7 +614,7 @@ class BlastFurnaceRoutine(
             // A Trade click is in flight → wait for the shop before re-clicking.
             if (System.currentTimeMillis() - tradeClickedAt < ACTION_RETRY_MS) return@section snap(300, 800)
             val ordan = ctx.npcs().closest(ORDAN)
-                ?: run { stats.status = "walking"; ctx.webWalking().walkTo(ANCHOR); return@section snap(300, 1200) }
+                ?: run { stats.status = "walking"; ctx.walker().global.pathTo(ANCHOR); return@section snap(300, 1200) }
             mark(ordan, Color.MAGENTA, "Trade")
             if (ordan.interact("Trade")) tradeClickedAt = System.currentTimeMillis()
             return@section snap(600, 1400)
@@ -781,9 +779,9 @@ class BlastFurnaceRoutine(
             bankOpening = false
         }
         // Left-click when "Use" is the clean default; else a PRECISE click on the chest's real clickbox
-        // (interactPrecise finds the true footprint instead of right-click-hunting a wrong point — which
+        // (a precise interact finds the true footprint instead of right-click-hunting a wrong point — which
         // spammed "No menu option 'Use'"). Fall back to the client's robust opener only if both miss.
-        if (chest.leftClickIfDefault("Use") || chest.interactPrecise("Use")) {
+        if (chest.leftClickIfDefault("Use") || chest.interact("Use")) {
             bankOpening = true; bankClickedAt = System.currentTimeMillis()
             return snap(400, 1000)
         }

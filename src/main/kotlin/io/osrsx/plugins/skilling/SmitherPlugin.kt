@@ -1,11 +1,11 @@
 package io.osrsx.plugins.skilling
 
-import io.osrsx.api.ItemRef
-import io.osrsx.api.profile
-import io.osrsx.config.PluginConfig
-import io.osrsx.config.and
-import io.osrsx.config.eq
-import io.osrsx.config.isTrue
+import io.osrsx.api.items.ItemRef
+import io.osrsx.api.platform.profile
+import io.osrsx.plugin.PluginSettings
+import io.osrsx.plugin.and
+import io.osrsx.plugin.eq
+import io.osrsx.plugin.isTrue
 import io.osrsx.plugin.Gfx2D
 import io.osrsx.plugin.HasPanel
 import io.osrsx.plugin.RoutinePlugin
@@ -26,7 +26,7 @@ import io.osrsx.plugin.routine
  */
 class SmitherPlugin : RoutinePlugin(), HasPanel {
 
-    object Config : PluginConfig("smither") {
+    object Config : PluginSettings("smither") {
         private const val ANVIL = "Anvil"
         private const val BF = "Blast Furnace"
 
@@ -145,7 +145,7 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
         val isBlastFurnace: Boolean get() = mode == BF
     }
 
-    override fun config() = Config
+    override fun settings() = Config
 
     private val stats by lazy { SmitherStats(ctx) }
     private val gear by lazy {
@@ -245,7 +245,7 @@ class SmitherPlugin : RoutinePlugin(), HasPanel {
 
     /** Reset the item to "first eligible" when the metal changes — a label for the old metal is invalid.
      *  Re-price when the Blast Furnace bar (or mode) changes so GP/hr tracks the new target. */
-    override fun onConfigChanged(key: String) {
+    override fun onSettingChanged(key: String) {
         if (key == "bar") Config.item = ""
         if (key == "bfBar" || key == "mode") refreshBarPrice()
     }
